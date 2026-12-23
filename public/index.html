@@ -631,7 +631,7 @@ main{padding:18px 14px 48px}
     return Array.prototype.map.call(a,function(n){return c[n%c.length]}).join('');
   }
   async function callUser(body){
-    var r=await DB.functions.invoke('kelola-user',{body:body});
+    var r=await DB.functions.invoke(cfg.userFunction||'kelola-user',{body:body});
     if(!r.error)return r.data;
     var m='',s=r.error.context&&r.error.context.status;
     try{m=(await r.error.context.json()).error}catch(e){}

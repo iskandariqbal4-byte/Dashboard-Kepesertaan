@@ -44,6 +44,8 @@ Mencatat link rekapan pekerjaan dan memantau masa aktif kontrak (PKS, CSR, MoU).
    2. Beri nama persis `kelola-user`, ganti seluruh kode contohnya dengan isi `supabase/functions/kelola-user/index.ts`, lalu deploy.
    3. Di pengaturan fungsi itu, matikan **Verify JWT**. Pemeriksaan admin dilakukan di dalam kodenya sendiri.
 
+   Kalau akhiran URL-nya bukan `kelola-user` (Supabase bisa memberi nama acak), tulis akhiran itu di `userFunction` pada `public/config.js`.
+
    Tidak ada kunci rahasia yang perlu diisi; Supabase menyediakannya otomatis di server.
 
 ### 2. Konfigurasi
