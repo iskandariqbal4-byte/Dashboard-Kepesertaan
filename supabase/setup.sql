@@ -15,6 +15,15 @@ create or replace function public.is_member() returns boolean
 language sql stable security definer set search_path = ''
 as $$ select exists (select 1 from public.members where user_id = (select auth.uid())) $$;
 
+-- Peran: 'admin' boleh menghapus permanen dan memulihkan cadangan; 'anggota' tidak.
+alter table public.members add column if not exists role text not null default 'anggota';
+alter table public.members drop constraint if exists members_role_check;
+alter table public.members add constraint members_role_check check (role in ('admin', 'anggota'));
+
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.members where user_id = (select auth.uid()) and role = 'admin') $$;
+
 -- ---------- Tabel data ----------
 create table if not exists public.links (
   id text primary key check (id ~ '^[A-Za-z0-9_-]{1,64}$'),
@@ -45,49 +54,186 @@ create table if not exists public.contracts (
   check (start_date is null or start_date <= end_date)
 );
 
--- rev naik setiap perubahan, dipakai aplikasi untuk mendeteksi dua orang mengubah data yang sama.
+-- Tempat sampah: deleted_at terisi = data ada di sampah.
+alter table public.links add column if not exists deleted_at timestamptz;
+alter table public.links add column if not exists deleted_by uuid;
+alter table public.contracts add column if not exists deleted_at timestamptz;
+alter table public.contracts add column if not exists deleted_by uuid;
+
+-- Penanggung jawab, tindak lanjut, dan kontrak asal (untuk perpanjangan / addendum).
+alter table public.contracts add column if not exists pic text not null default '';
+alter table public.contracts add column if not exists follow_up text not null default 'belum';
+alter table public.contracts add column if not exists parent_id text;
+alter table public.contracts drop constraint if exists contracts_follow_up_check;
+alter table public.contracts add constraint contracts_follow_up_check
+  check (follow_up in ('belum', 'negosiasi', 'diperpanjang', 'tidak'));
+alter table public.contracts drop constraint if exists contracts_parent_check;
+alter table public.contracts add constraint contracts_parent_check check (parent_id <> id);
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'contracts_parent_fkey') then
+    alter table public.contracts add constraint contracts_parent_fkey
+      foreign key (parent_id) references public.contracts(id) on delete set null;
+  end if;
+end $$;
+create index if not exists contracts_parent_idx on public.contracts (parent_id);
+
+-- Kolom pencatat diisi server, bukan aplikasi. rev naik setiap perubahan dan dipakai
+-- aplikasi untuk mendeteksi dua orang mengubah data yang sama.
 create or replace function public.touch_row() returns trigger
 language plpgsql set search_path = ''
 as $$
 begin
-  new.rev := old.rev + 1;
-  new.created_at := old.created_at;
+  if tg_op = 'INSERT' then
+    new.rev := 1;
+    new.created_at := now();
+  else
+    new.rev := old.rev + 1;
+    new.created_at := old.created_at;
+  end if;
   new.updated_at := now();
   new.updated_by := auth.uid();
+  if new.deleted_at is null then
+    new.deleted_by := null;
+  elsif tg_op = 'UPDATE' and old.deleted_at is not null then
+    new.deleted_at := old.deleted_at;
+    new.deleted_by := old.deleted_by;
+  else
+    new.deleted_at := now();
+    new.deleted_by := auth.uid();
+  end if;
   return new;
 end $$;
 
 drop trigger if exists links_touch on public.links;
-create trigger links_touch before update on public.links
+create trigger links_touch before insert or update on public.links
   for each row execute function public.touch_row();
 drop trigger if exists contracts_touch on public.contracts;
-create trigger contracts_touch before update on public.contracts
+create trigger contracts_touch before insert or update on public.contracts
   for each row execute function public.touch_row();
+
+-- Lampiran yang dihapus anggota hanya ditandai "removed"; catatannya tidak boleh hilang.
+create or replace function public.keep_files() returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if auth.uid() is not null and not public.is_admin() and exists (
+    select 1 from jsonb_array_elements(old.files) o
+    where not new.files @> jsonb_build_array(jsonb_build_object('id', o->'id'))
+  ) then
+    raise exception 'Hanya admin yang bisa menghapus lampiran secara permanen';
+  end if;
+  return new;
+end $$;
+drop trigger if exists contracts_keep_files on public.contracts;
+create trigger contracts_keep_files before update on public.contracts
+  for each row execute function public.keep_files();
+
+-- ---------- Riwayat perubahan ----------
+-- Diisi otomatis oleh database; tidak ada yang bisa mengubahnya dari aplikasi.
+create table if not exists public.history (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  user_id uuid,
+  user_name text not null,
+  tbl text not null,
+  row_id text not null,
+  title text not null,
+  action text not null,
+  changes jsonb not null default '{}'
+);
+create index if not exists history_row_idx on public.history (row_id, id desc);
+
+create or replace function public.log_change() returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  o jsonb := case when tg_op = 'INSERT' then '{}'::jsonb else to_jsonb(old) end;
+  n jsonb := case when tg_op = 'DELETE' then '{}'::jsonb else to_jsonb(new) end;
+  r jsonb := case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end;
+  act text;
+  diff jsonb := '{}';
+  uid uuid := auth.uid();
+begin
+  if tg_op = 'INSERT' then act := 'tambah';
+  elsif tg_op = 'DELETE' then act := 'hapus permanen';
+  else
+    select coalesce(jsonb_object_agg(key, jsonb_build_array(o->key, value)), '{}') into diff
+    from jsonb_each(n)
+    where o->key is distinct from value
+      and key not in ('rev', 'created_at', 'updated_at', 'updated_by', 'deleted_at', 'deleted_by');
+    if old.deleted_at is null and new.deleted_at is not null then act := 'hapus';
+    elsif old.deleted_at is not null and new.deleted_at is null then act := 'pulihkan';
+    elsif diff = '{}' then return null;
+    else act := 'ubah';
+    end if;
+  end if;
+  insert into public.history (user_id, user_name, tbl, row_id, title, action, changes)
+  values (uid,
+    coalesce((select nullif(name, '') from public.members where user_id = uid),
+             (select email from auth.users where id = uid), 'Sistem'),
+    tg_table_name, r->>'id', r->>'title', act, diff);
+  return null;
+end $$;
+
+drop trigger if exists links_log on public.links;
+create trigger links_log after insert or update or delete on public.links
+  for each row execute function public.log_change();
+drop trigger if exists contracts_log on public.contracts;
+create trigger contracts_log after insert or update or delete on public.contracts
+  for each row execute function public.log_change();
 
 -- ---------- Aturan akses ----------
 alter table public.members enable row level security;
 alter table public.links enable row level security;
 alter table public.contracts enable row level security;
+alter table public.history enable row level security;
 
-revoke all on public.members, public.links, public.contracts from anon, authenticated;
-grant select on public.members to authenticated;
+revoke all on public.members, public.links, public.contracts, public.history from anon, authenticated;
+grant select on public.members, public.history to authenticated;
 grant select, insert, update, delete on public.links, public.contracts to authenticated;
-revoke execute on function public.is_member() from public, anon;
-grant execute on function public.is_member() to authenticated;
+revoke execute on function public.is_member(), public.is_admin() from public, anon;
+grant execute on function public.is_member(), public.is_admin() to authenticated;
+revoke execute on function public.log_change(), public.touch_row(), public.keep_files() from public, anon, authenticated;
 
 drop policy if exists "lihat keanggotaan sendiri" on public.members;
-create policy "lihat keanggotaan sendiri" on public.members
-  for select to authenticated using (user_id = (select auth.uid()));
+drop policy if exists "anggota lihat daftar anggota" on public.members;
+create policy "anggota lihat daftar anggota" on public.members
+  for select to authenticated using ((select public.is_member()));
 
+drop policy if exists "anggota lihat riwayat" on public.history;
+create policy "anggota lihat riwayat" on public.history
+  for select to authenticated using ((select public.is_member()));
+
+-- Anggota menghapus = memindahkan ke sampah (update). Hapus permanen hanya admin, dan hanya dari sampah.
 drop policy if exists "anggota kelola link" on public.links;
-create policy "anggota kelola link" on public.links
-  for all to authenticated
+drop policy if exists "anggota lihat link" on public.links;
+create policy "anggota lihat link" on public.links
+  for select to authenticated using ((select public.is_member()));
+drop policy if exists "anggota tambah link" on public.links;
+create policy "anggota tambah link" on public.links
+  for insert to authenticated with check ((select public.is_member()));
+drop policy if exists "anggota ubah link" on public.links;
+create policy "anggota ubah link" on public.links
+  for update to authenticated
   using ((select public.is_member())) with check ((select public.is_member()));
+drop policy if exists "admin hapus permanen link" on public.links;
+create policy "admin hapus permanen link" on public.links
+  for delete to authenticated using (deleted_at is not null and (select public.is_admin()));
 
 drop policy if exists "anggota kelola kontrak" on public.contracts;
-create policy "anggota kelola kontrak" on public.contracts
-  for all to authenticated
+drop policy if exists "anggota lihat kontrak" on public.contracts;
+create policy "anggota lihat kontrak" on public.contracts
+  for select to authenticated using ((select public.is_member()));
+drop policy if exists "anggota tambah kontrak" on public.contracts;
+create policy "anggota tambah kontrak" on public.contracts
+  for insert to authenticated with check ((select public.is_member()));
+drop policy if exists "anggota ubah kontrak" on public.contracts;
+create policy "anggota ubah kontrak" on public.contracts
+  for update to authenticated
   using ((select public.is_member())) with check ((select public.is_member()));
+drop policy if exists "admin hapus permanen kontrak" on public.contracts;
+create policy "admin hapus permanen kontrak" on public.contracts
+  for delete to authenticated using (deleted_at is not null and (select public.is_admin()));
 
 -- ---------- Penyimpanan PDF (privat, maksimal 50 MB per file) ----------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -97,8 +243,31 @@ on conflict (id) do update set
   file_size_limit = excluded.file_size_limit,
   allowed_mime_types = excluded.allowed_mime_types;
 
+create or replace function public.pdf_in_use(object_name text) returns boolean
+language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.contracts
+  where files @> jsonb_build_array(jsonb_build_object('id', regexp_replace(object_name, '\.pdf$', '')))) $$;
+revoke execute on function public.pdf_in_use(text) from public, anon;
+grant execute on function public.pdf_in_use(text) to authenticated;
+
 drop policy if exists "anggota kelola pdf kontrak" on storage.objects;
-create policy "anggota kelola pdf kontrak" on storage.objects
-  for all to authenticated
-  using (bucket_id = 'kontrak-pdf' and (select public.is_member()))
-  with check (bucket_id = 'kontrak-pdf' and (select public.is_member()));
+drop policy if exists "anggota lihat pdf kontrak" on storage.objects;
+create policy "anggota lihat pdf kontrak" on storage.objects
+  for select to authenticated using (bucket_id = 'kontrak-pdf' and (select public.is_member()));
+drop policy if exists "anggota unggah pdf kontrak" on storage.objects;
+create policy "anggota unggah pdf kontrak" on storage.objects
+  for insert to authenticated with check (bucket_id = 'kontrak-pdf' and (select public.is_member()));
+drop policy if exists "admin timpa pdf kontrak" on storage.objects;
+create policy "admin timpa pdf kontrak" on storage.objects
+  for update to authenticated
+  using (bucket_id = 'kontrak-pdf' and (select public.is_admin()))
+  with check (bucket_id = 'kontrak-pdf' and (select public.is_admin()));
+-- Anggota hanya bisa membuang unggahannya sendiri yang batal dipakai.
+drop policy if exists "hapus pdf kontrak" on storage.objects;
+create policy "hapus pdf kontrak" on storage.objects
+  for delete to authenticated using (
+    bucket_id = 'kontrak-pdf' and (
+      (select public.is_admin())
+      or ((select public.is_member()) and owner_id = (select auth.uid())::text and not public.pdf_in_use(name))
+    )
+  );
