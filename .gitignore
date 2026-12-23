@@ -1,0 +1,4 @@
+# File cadangan berisi data kontrak dan PDF
+cadangan-dashboard-*.json
+kontrak-pks-*.csv
+.env*
