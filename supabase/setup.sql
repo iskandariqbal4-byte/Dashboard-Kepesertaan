@@ -271,3 +271,82 @@ create policy "hapus pdf kontrak" on storage.objects
       or ((select public.is_member()) and owner_id = (select auth.uid())::text and not public.pdf_in_use(name))
     )
   );
+
+-- ---------- Kelola user (khusus admin) ----------
+-- Membuat dan menghapus akun dilakukan Edge Function "kelola-user"; peran dan akses diatur di sini.
+create or replace function public.list_users()
+returns table (user_id uuid, email text, name text, role text, last_sign_in_at timestamptz)
+language plpgsql stable security definer set search_path = ''
+as $$
+begin
+  if not public.is_admin() then raise exception 'Hanya admin yang bisa melihat daftar user'; end if;
+  return query select u.id, u.email::text, m.name, m.role, u.last_sign_in_at
+    from auth.users u left join public.members m on m.user_id = u.id
+    order by (m.user_id is null), lower(coalesce(nullif(m.name, ''), u.email));
+end $$;
+
+create or replace function public.log_member(uid uuid, act text, diff jsonb) returns void
+language sql security definer set search_path = ''
+as $$
+  insert into public.history (user_id, user_name, tbl, row_id, title, action, changes)
+  values (auth.uid(),
+    coalesce((select nullif(name, '') from public.members where user_id = auth.uid()),
+             (select email from auth.users where id = auth.uid()), 'Sistem'),
+    'members', uid::text,
+    coalesce((select nullif(name, '') from public.members where user_id = uid),
+             (select email from auth.users where id = uid), uid::text), act, diff);
+$$;
+
+-- Admin tidak bisa menurunkan atau mencabut dirinya sendiri, jadi selalu tersisa minimal satu admin.
+-- Tabel dikunci supaya dua admin tidak bisa saling mencabut pada saat yang sama.
+create or replace function public.save_member(uid uuid, new_name text, new_role text) returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  o public.members;
+  diff jsonb := '{}';
+begin
+  lock table public.members in share row exclusive mode;
+  if not public.is_admin() then raise exception 'Hanya admin yang bisa mengelola user'; end if;
+  if new_role is null or new_role not in ('admin', 'anggota') then raise exception 'Peran tidak valid'; end if;
+  if coalesce(trim(new_name), '') = '' then raise exception 'Nama wajib diisi'; end if;
+  if not exists (select 1 from auth.users where id = uid) then raise exception 'Akun tidak ditemukan'; end if;
+  if uid = auth.uid() and new_role <> 'admin' then raise exception 'Anda tidak bisa menurunkan peran sendiri'; end if;
+  select * into o from public.members where user_id = uid;
+  insert into public.members (user_id, name, role) values (uid, trim(new_name), new_role)
+    on conflict (user_id) do update set name = excluded.name, role = excluded.role;
+  if o.user_id is null then
+    perform public.log_member(uid, 'beri akses', jsonb_build_object('role', jsonb_build_array(null, new_role)));
+    return;
+  end if;
+  if o.name <> trim(new_name) then diff := diff || jsonb_build_object('name', jsonb_build_array(o.name, trim(new_name))); end if;
+  if o.role <> new_role then diff := diff || jsonb_build_object('role', jsonb_build_array(o.role, new_role)); end if;
+  if diff <> '{}' then perform public.log_member(uid, 'ubah', diff); end if;
+end $$;
+
+create or replace function public.remove_member(uid uuid) returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  lock table public.members in share row exclusive mode;
+  if not public.is_admin() then raise exception 'Hanya admin yang bisa mengelola user'; end if;
+  if uid = auth.uid() then raise exception 'Anda tidak bisa mencabut akses sendiri'; end if;
+  if exists (select 1 from public.members where user_id = uid) then
+    perform public.log_member(uid, 'cabut akses', '{}');
+    delete from public.members where user_id = uid;
+  end if;
+end $$;
+
+create or replace function public.log_password_reset(uid uuid) returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not public.is_admin() then raise exception 'Hanya admin yang bisa mengelola user'; end if;
+  perform public.log_member(uid, 'reset password', '{}');
+end $$;
+
+revoke execute on function public.log_member(uuid, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.list_users(), public.save_member(uuid, text, text),
+  public.remove_member(uuid), public.log_password_reset(uuid) from public, anon;
+grant execute on function public.list_users(), public.save_member(uuid, text, text),
+  public.remove_member(uuid), public.log_password_reset(uuid) to authenticated;

@@ -7,6 +7,7 @@ Mencatat link rekapan pekerjaan dan memantau masa aktif kontrak (PKS, CSR, MoU).
 | `public/` | Versi online: login, data bersama di Supabase. Hanya folder ini yang dipublikasikan. |
 | `supabase/setup.sql` | Tabel, peran, riwayat, aturan akses, dan penyimpanan PDF |
 | `supabase/telegram.sql` | Pengingat kontrak lewat Telegram (opsional) |
+| `supabase/functions/kelola-user/` | Fungsi server untuk membuat, mereset, dan menghapus akun |
 | `wrangler.jsonc` | Konfigurasi deploy Cloudflare |
 | `dashboard-rekapan-mandiri.html` | Versi lama: data tersimpan di browser masing-masing |
 
@@ -19,7 +20,7 @@ Mencatat link rekapan pekerjaan dan memantau masa aktif kontrak (PKS, CSR, MoU).
 1. Buat project di https://supabase.com, pilih region terdekat (misalnya Singapore).
 2. Buka **SQL Editor**, tempel seluruh isi `supabase/setup.sql`, lalu **Run**.
 3. Di pengaturan **Authentication**, matikan pendaftaran pengguna baru (*Allow new users to sign up*).
-4. Di **Authentication > Users**, tambahkan akun (email dan password) untuk setiap orang.
+4. Di **Authentication > Users**, buat akun untuk admin pertama (centang *Auto Confirm User*).
 5. Daftarkan akun itu sebagai anggota lewat **SQL Editor**:
 
    ```sql
@@ -27,7 +28,7 @@ Mencatat link rekapan pekerjaan dan memantau masa aktif kontrak (PKS, CSR, MoU).
    select id, 'Nama Orang' from auth.users where email = 'email@contoh.com';
    ```
 
-   Jadikan minimal satu orang **admin**:
+   Lalu jadikan **admin**:
 
    ```sql
    update public.members set role = 'admin'
@@ -35,12 +36,15 @@ Mencatat link rekapan pekerjaan dan memantau masa aktif kontrak (PKS, CSR, MoU).
    returning *;
    ```
 
-   Akun yang tidak ada di `members` tidak bisa melihat data apa pun. Untuk mencabut akses:
+   Akun yang tidak ada di `members` tidak bisa melihat data apa pun.
+   User berikutnya cukup ditambahkan dari menu **Kelola user** di dashboard.
 
-   ```sql
-   delete from public.members
-   where user_id = (select id from auth.users where email = 'email@contoh.com');
-   ```
+6. Pasang fungsi server untuk menu **Kelola user**:
+   1. Buka **Edge Functions > Deploy a new function > Via Editor**.
+   2. Beri nama persis `kelola-user`, ganti seluruh kode contohnya dengan isi `supabase/functions/kelola-user/index.ts`, lalu deploy.
+   3. Di pengaturan fungsi itu, matikan **Verify JWT**. Pemeriksaan admin dilakukan di dalam kodenya sendiri.
+
+   Tidak ada kunci rahasia yang perlu diisi; Supabase menyediakannya otomatis di server.
 
 ### 2. Konfigurasi
 
@@ -74,7 +78,7 @@ Isi pesan: judul, tanggal berakhir, dan PIC. Nilai kontrak tidak dikirim, tetapi
 3. Buka `https://api.telegram.org/bot<TOKEN>/getUpdates` di browser dan cari `"chat":{"id":...}`. ID grup biasanya diawali tanda minus.
 4. Di Supabase, aktifkan **Integrations > Vault**, lalu tambahkan dua secret: `telegram_bot_token` dan `telegram_chat_id`.
 5. Jalankan `supabase/telegram.sql` di SQL Editor.
-6. Uji dengan `select public.send_contract_reminders();`
+6. Di dashboard, buka **Pengaturan > Pengingat Telegram**, lalu klik **Kirim pesan uji**.
 
 Jangan menaruh token di repo atau di chat. Untuk mematikan: `select cron.unschedule('pengingat-kontrak');`
 
@@ -92,4 +96,4 @@ Data dengan ID yang sama akan ditimpa untuk semua pengguna. Jangan simpan file c
 - Semua anggota bisa menambah, mengubah, dan memindahkan data ke Sampah. Hanya **admin** yang bisa menghapus permanen dan memulihkan cadangan.
 - Lampiran PDF yang dihapus lewat **Ubah** hanya disembunyikan; bisa dikembalikan dari formulir yang sama.
 - Riwayat perubahan dicatat database dan tidak ikut dalam file cadangan.
-- Lupa password: hapus akunnya di **Authentication > Users**, buat ulang, lalu daftarkan lagi sebagai anggota. Data dan riwayat tidak ikut terhapus.
+- Lupa password: admin membuka **Kelola user > Reset password**, lalu mengirim password barunya ke orang tersebut.

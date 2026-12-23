@@ -77,3 +77,46 @@ revoke execute on function public.send_contract_reminders() from public, anon, a
 
 -- Setiap 10 menit antara 08.00 dan 08.50 WIB (01 UTC). Pengulangan hanya mengirim yang belum terkirim.
 select cron.schedule('pengingat-kontrak', '*/10 1 * * *', 'select public.send_contract_reminders()');
+
+-- ---------- Status dan pesan uji untuk halaman Pengaturan (khusus admin) ----------
+create or replace function public.reminder_status() returns jsonb
+language plpgsql stable security definer set search_path = ''
+as $$
+begin
+  if not public.is_admin() then raise exception 'Khusus admin'; end if;
+  return jsonb_build_object(
+    'ready', (select count(*) = 2 from vault.decrypted_secrets
+              where name in ('telegram_bot_token', 'telegram_chat_id') and decrypted_secret <> ''),
+    'last_sent', (select max(sent_at) from public.reminder_log where ok));
+end $$;
+
+create or replace function public.send_test_reminder() returns bigint
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  token text := (select decrypted_secret from vault.decrypted_secrets where name = 'telegram_bot_token');
+  chat text := (select decrypted_secret from vault.decrypted_secrets where name = 'telegram_chat_id');
+begin
+  if not public.is_admin() then raise exception 'Khusus admin'; end if;
+  if token is null or chat is null then raise exception 'Token atau chat ID belum diisi di Vault'; end if;
+  return net.http_post(
+    url := 'https://api.telegram.org/bot' || token || '/sendMessage',
+    body := jsonb_build_object('chat_id', chat, 'text', 'Pesan uji dari Dashboard Kepesertaan. Pengingat kontrak sudah tersambung.'));
+end $$;
+
+-- null = belum ada jawaban; 'ok' = terkirim; selain itu = pesan kesalahan.
+create or replace function public.reminder_result(req bigint) returns text
+language plpgsql stable security definer set search_path = ''
+as $$
+begin
+  if not public.is_admin() then raise exception 'Khusus admin'; end if;
+  return (select case when status_code = 200 then 'ok'
+      when status_code in (401, 404) then 'Token bot salah'
+      when status_code = 400 then 'Chat ID salah atau bot belum dimasukkan ke grup'
+      when status_code = 403 then 'Bot dikeluarkan dari grup atau diblokir'
+      else 'Telegram tidak menjawab dengan benar (' || coalesce(status_code::text, 'waktu habis') || ')' end
+    from net._http_response where id = req);
+end $$;
+
+revoke execute on function public.reminder_status(), public.send_test_reminder(), public.reminder_result(bigint) from public, anon;
+grant execute on function public.reminder_status(), public.send_test_reminder(), public.reminder_result(bigint) to authenticated;
